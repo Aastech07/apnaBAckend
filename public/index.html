@@ -1063,8 +1063,11 @@
   </div>
 
   <script>
-    // Dynamic Server URL (supports localhost, local Wi-Fi, and cloud production)
-    const API_BASE = window.location.origin;
+    // Dynamic Server URL (supports Render cloud, localhost, local Wi-Fi, and direct file:// open)
+    const DEFAULT_CLOUD_URL = 'https://apnabackend-jpkt.onrender.com';
+    const API_BASE = (window.location.protocol === 'http:' || window.location.protocol === 'https:')
+      ? window.location.origin
+      : DEFAULT_CLOUD_URL;
     const PAGE_SIZE = 80;
 
     // Gallery state
@@ -1201,12 +1204,19 @@
           document.getElementById('totalSize').textContent = formatBytes(data.totalSizeBytes);
         }
 
-        if (window.location.hostname.includes('render.com') || window.location.protocol === 'https:') {
-          document.getElementById('endpointHost').textContent = window.location.origin;
-          document.getElementById('endpointHint').textContent = '☁️ Live Cloud Production API';
+        const cloudUrl = data.publicUrl || DEFAULT_CLOUD_URL;
+        const endpointHostEl = document.getElementById('endpointHost');
+        const endpointHintEl = document.getElementById('endpointHint');
+
+        if (window.location.protocol === 'https:' || window.location.hostname.includes('onrender.com') || window.location.protocol === 'file:') {
+          endpointHostEl.textContent = API_BASE;
+          endpointHintEl.textContent = '☁️ Live Cloud Production API';
         } else if (data.hostIp) {
-          document.getElementById('endpointHost').textContent = `http://${data.hostIp}:${data.port || 5000}`;
-          document.getElementById('endpointHint').textContent = '💻 Local Development Server';
+          endpointHostEl.textContent = `http://${data.hostIp}:${data.port || 5000}`;
+          endpointHintEl.innerHTML = `💻 Local Dev • Live: <a href="${escapeHtml(cloudUrl)}" target="_blank" rel="noopener" style="color:#a5b4fc;text-decoration:none;">${escapeHtml(cloudUrl)}</a>`;
+        } else {
+          endpointHostEl.textContent = cloudUrl;
+          endpointHintEl.textContent = '☁️ Live Cloud Production API';
         }
 
         // Detect new uploads without re-rendering existing gallery cards

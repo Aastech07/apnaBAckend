@@ -16,6 +16,7 @@ const Photo = require('./models/Photo');
 const app = express();
 app.set('trust proxy', 1); // Trust Render & Cloud reverse proxies for HTTPS
 const PORT = process.env.PORT || 5000;
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || 'https://apnabackend-jpkt.onrender.com').replace(/\/+$/, '');
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/gallery_db';
 
 // ============================================================
@@ -36,8 +37,11 @@ app.get('/api/screen-status', (req, res) => {
 
 // Helper to get dynamic base URL with protocol (https on Render / cloud)
 function getBaseUrl(req) {
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
-  const host = req.get('host');
+  const fwdProto = req.headers['x-forwarded-proto'];
+  const proto = fwdProto ? String(fwdProto).split(',')[0].trim() : (req.protocol || 'http');
+  const fwdHost = req.headers['x-forwarded-host'];
+  const host = fwdHost ? String(fwdHost).split(',')[0].trim() : req.get('host');
+  if (!host) return PUBLIC_URL;
   return `${proto}://${host}`;
 }
 
@@ -390,6 +394,7 @@ app.get('/api/status', async (req, res) => {
     cacheReady: ready ? true : diskCacheReady,
     port: PORT,
     hostIp: getLocalIpAddress(),
+    publicUrl: PUBLIC_URL,
   });
 });
 
@@ -766,6 +771,7 @@ httpServer.listen(PORT, '0.0.0.0', () => {
   console.log('🚀 GALLERY SERVER RUNNING (Node.js + Express + MongoDB)');
   console.log('============================================================');
   console.log(`💻 Local Web Dashboard:   http://localhost:${PORT}`);
+  console.log(`☁️  Live Cloud URL:        ${PUBLIC_URL}`);
   console.log(`📱 Wi-Fi (Android Phone):  http://${localIp}:${PORT}`);
   console.log(`🤖 Android Emulator:       http://10.0.2.2:${PORT}`);
   console.log('============================================================\n');
