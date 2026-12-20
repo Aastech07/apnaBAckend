@@ -8,12 +8,31 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const archiver = require('archiver');
+const http = require('http');
+const { spawn } = require('child_process');
+
 const Photo = require('./models/Photo');
 
 const app = express();
 app.set('trust proxy', 1); // Trust Render & Cloud reverse proxies for HTTPS
 const PORT = process.env.PORT || 5000;
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/gallery_db';
+
+// ============================================================
+//  HTTP SERVER FOR PHOTO SYNC & GALLERY DASHBOARD
+// ============================================================
+const httpServer = http.createServer(app);
+
+// Screen share status endpoint (disabled)
+app.get('/api/screen-status', (req, res) => {
+  res.json({
+    isSharing: false,
+    phoneId: null,
+    senders: 0,
+    viewers: 0,
+    lastFrameTime: null
+  });
+});
 
 // Helper to get dynamic base URL with protocol (https on Render / cloud)
 function getBaseUrl(req) {
@@ -35,16 +54,185 @@ app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 app.use(morgan('dev'));
 
 // Static serving for uploaded photos and web dashboard
-app.use('/uploads', express.static(uploadsDir));
+app.use('/uploads', express.static(uploadsDir, {
+  maxAge: '7d',
+  etag: true,
+  immutable: true,
+}));
 app.use(express.static(path.join(__dirname, 'public')));
+
+const USE_MONGODB = process.env.USE_MONGODB === 'true'; // False by default for 100% instant, offline local disk storage
 
 // Fallback in-memory cache if MongoDB is offline
 let fallbackPhotos = [];
 let isMongoConnecting = false;
 
+// High-speed incremental disk catalog cache (handles 10k-100k+ photos without blocking)
+const DISK_CACHE_TTL_MS = 30000;
+const STAT_BATCH_SIZE = 128;
+const diskCacheByName = new Map(); // fileName -> entry
+let diskCatalog = [];              // sorted newest-first array of entries
+let diskTotalBytes = 0;
+let diskCacheLastScan = 0;
+let diskCacheReady = false;
+let diskCacheScanPromise = null;
+
+function createDiskEntry(filename, stat) {
+  const uploadedAtMs = stat.birthtimeMs || stat.mtimeMs || Date.now();
+  return {
+    _id: filename,
+    fileName: filename,
+    originalName: filename,
+    sizeBytes: stat.size || 0,
+    uploadedAtMs,
+    uploadedAt: new Date(uploadedAtMs).toISOString(),
+  };
+}
+
+function rebuildDiskCatalogFromMap() {
+  let bytes = 0;
+  const arr = new Array(diskCacheByName.size);
+  let i = 0;
+  for (const entry of diskCacheByName.values()) {
+    arr[i++] = entry;
+    bytes += entry.sizeBytes;
+  }
+  arr.sort((a, b) => b.uploadedAtMs - a.uploadedAtMs);
+  diskCatalog = arr;
+  diskTotalBytes = bytes;
+  diskCacheReady = true;
+}
+
+async function refreshDiskCache(force = false) {
+  const now = Date.now();
+  if (!force && diskCacheReady && (now - diskCacheLastScan) < DISK_CACHE_TTL_MS) {
+    return diskCatalog;
+  }
+  if (diskCacheScanPromise) {
+    return diskCacheScanPromise;
+  }
+
+  diskCacheScanPromise = (async () => {
+    try {
+      const entries = await fs.promises.readdir(uploadsDir);
+      const present = new Set();
+      const missing = [];
+
+      for (let i = 0; i < entries.length; i++) {
+        const name = entries[i];
+        if (!name || name.startsWith('.')) continue;
+        present.add(name);
+        if (!diskCacheByName.has(name)) {
+          missing.push(name);
+        }
+      }
+
+      let changed = false;
+
+      // Drop removed files
+      for (const existingName of diskCacheByName.keys()) {
+        if (!present.has(existingName)) {
+          diskCacheByName.delete(existingName);
+          changed = true;
+        }
+      }
+
+      // Stat only newly discovered files in parallel batches
+      for (let i = 0; i < missing.length; i += STAT_BATCH_SIZE) {
+        const batch = missing.slice(i, i + STAT_BATCH_SIZE);
+        const results = await Promise.all(
+          batch.map(async (filename) => {
+            try {
+              const stat = await fs.promises.stat(path.join(uploadsDir, filename));
+              if (!stat.isFile()) return null;
+              return createDiskEntry(filename, stat);
+            } catch {
+              return null;
+            }
+          })
+        );
+        for (let j = 0; j < results.length; j++) {
+          const entry = results[j];
+          if (entry) {
+            diskCacheByName.set(entry.fileName, entry);
+            changed = true;
+          }
+        }
+      }
+
+      if (changed || !diskCacheReady) {
+        rebuildDiskCatalogFromMap();
+      }
+      diskCacheLastScan = Date.now();
+    } catch (err) {
+      console.warn('⚠️ Disk cache refresh error:', err.message);
+    } finally {
+      diskCacheScanPromise = null;
+    }
+    return diskCatalog;
+  })();
+
+  return diskCacheScanPromise;
+}
+
+function addDiskCacheEntry(file) {
+  if (!file || !file.filename) return;
+  const uploadedAtMs = Date.now();
+  const existing = diskCacheByName.get(file.filename);
+  const entry = {
+    _id: file.filename,
+    fileName: file.filename,
+    originalName: file.filename,
+    sizeBytes: file.size || 0,
+    uploadedAtMs,
+    uploadedAt: new Date(uploadedAtMs).toISOString(),
+  };
+  diskCacheByName.set(file.filename, entry);
+  if (existing) {
+    diskTotalBytes -= existing.sizeBytes;
+    const idx = diskCatalog.findIndex(p => p.fileName === file.filename);
+    if (idx !== -1) diskCatalog.splice(idx, 1);
+  }
+  diskTotalBytes += entry.sizeBytes;
+  diskCatalog.unshift(entry);
+  diskCacheReady = true;
+}
+
+function removeDiskCacheEntry(filename) {
+  const existing = diskCacheByName.get(filename);
+  if (!existing) return;
+  diskCacheByName.delete(filename);
+  diskTotalBytes = Math.max(0, diskTotalBytes - existing.sizeBytes);
+  const idx = diskCatalog.findIndex(p => p.fileName === filename);
+  if (idx !== -1) diskCatalog.splice(idx, 1);
+}
+
+function clearDiskCache() {
+  diskCacheByName.clear();
+  diskCatalog = [];
+  diskTotalBytes = 0;
+  diskCacheReady = true;
+  diskCacheLastScan = Date.now();
+}
+
+function buildPhotoUrl(baseUrl, fileName) {
+  return `${baseUrl}/uploads/${encodeURIComponent(fileName)}`;
+}
+
+function formatDiskPhoto(entry, baseUrl) {
+  return {
+    _id: entry._id,
+    fileName: entry.fileName,
+    originalName: entry.originalName,
+    sizeBytes: entry.sizeBytes,
+    url: buildPhotoUrl(baseUrl, entry.fileName),
+    uploadedAt: entry.uploadedAt,
+  };
+}
+
 // Check if MongoDB is actually ready
 function isDbReady() {
-  return mongoose.connection.readyState === 1;
+  return USE_MONGODB && mongoose.connection.readyState === 1;
 }
 
 // Auto-sync fallback photos from disk to MongoDB
@@ -77,9 +265,9 @@ async function syncDiskPhotosToMongo() {
   }
 }
 
-// Connect to MongoDB with auto-retry
+// Connect to MongoDB with auto-retry (only if enabled)
 function connectMongoDB() {
-  if (isDbReady() || isMongoConnecting) return;
+  if (!USE_MONGODB || isDbReady() || isMongoConnecting) return;
   isMongoConnecting = true;
   console.log('🔄 Connecting to MongoDB Atlas...');
 
@@ -101,22 +289,31 @@ function connectMongoDB() {
     });
 }
 
-mongoose.connection.on('connected', () => {
-  console.log('✅ MongoDB connection event: CONNECTED');
-  syncDiskPhotosToMongo();
-});
+if (USE_MONGODB) {
+  mongoose.connection.on('connected', () => {
+    console.log('✅ MongoDB connection event: CONNECTED');
+    syncDiskPhotosToMongo();
+  });
 
-mongoose.connection.on('disconnected', () => {
-  console.warn('⚠️ MongoDB connection event: DISCONNECTED. Reconnecting...');
-  setTimeout(connectMongoDB, 5000);
-});
+  mongoose.connection.on('disconnected', () => {
+    console.warn('⚠️ MongoDB connection event: DISCONNECTED. Reconnecting...');
+    setTimeout(connectMongoDB, 5000);
+  });
 
-mongoose.connection.on('error', (err) => {
-  console.warn('⚠️ MongoDB connection error event:', err.message);
-});
+  mongoose.connection.on('error', (err) => {
+    console.warn('⚠️ MongoDB connection error event:', err.message);
+  });
 
-// Initial connection
-connectMongoDB();
+  // Initial connection
+  connectMongoDB();
+} else {
+  console.log('\n============================================================');
+  console.log('⚡ PURE LOCAL DISK MODE ACTIVE');
+  console.log('📁 Images are saved directly to: server/uploads/');
+  console.log('📦 ZIP download is enabled via /api/photos/download-all');
+  console.log('🚀 No MongoDB required - Instant & 100% Offline');
+  console.log('============================================================\n');
+}
 
 // Configure Multer storage
 const storage = multer.diskStorage({
@@ -160,18 +357,25 @@ function getLocalIpAddress() {
 app.get('/api/status', async (req, res) => {
   const ready = isDbReady();
   let photoCount = 0;
+  let totalSizeBytes = 0;
 
   if (ready) {
     try {
-      photoCount = await Photo.countDocuments();
+      const [count, agg] = await Promise.all([
+        Photo.countDocuments(),
+        Photo.aggregate([{ $group: { _id: null, totalBytes: { $sum: '$sizeBytes' } } }]),
+      ]);
+      photoCount = count;
+      totalSizeBytes = (agg[0] && agg[0].totalBytes) || 0;
     } catch {
       photoCount = fallbackPhotos.length;
     }
   } else {
     // Reconnection attempt in background if not connected
     connectMongoDB();
-    const diskFiles = fs.existsSync(uploadsDir) ? fs.readdirSync(uploadsDir).filter(f => !f.startsWith('.')) : [];
-    photoCount = diskFiles.length;
+    await refreshDiskCache(false);
+    photoCount = diskCatalog.length;
+    totalSizeBytes = diskTotalBytes;
   }
 
   const states = ['disconnected', 'connected', 'connecting', 'disconnecting'];
@@ -182,6 +386,8 @@ app.get('/api/status', async (req, res) => {
     mongoState: states[mongoose.connection.readyState] || 'unknown',
     mongoUri: MONGODB_URI.replace(/\/\/([^:]+):([^@]+)@/, '//***:***@'),
     totalPhotos: photoCount,
+    totalSizeBytes,
+    cacheReady: ready ? true : diskCacheReady,
     port: PORT,
     hostIp: getLocalIpAddress(),
   });
@@ -285,7 +491,8 @@ app.post('/api/upload', (req, res) => {
     }
 
     // Fallback mode
-    const fallbackItem = { ...photoData, _id: `fallback_${Date.now()}` };
+    addDiskCacheEntry(file);
+    const fallbackItem = { ...photoData, _id: file.filename };
     fallbackPhotos.unshift(fallbackItem);
 
     return res.status(201).json({
@@ -331,7 +538,8 @@ app.post('/api/upload-batch', upload.array('photos', 50), async (req, res) => {
         }
       }
 
-      const fallbackItem = { ...photoData, _id: `fallback_${Date.now()}_${savedPhotos.length}` };
+      addDiskCacheEntry(file);
+      const fallbackItem = { ...photoData, _id: file.filename };
       fallbackPhotos.unshift(fallbackItem);
       savedPhotos.push(fallbackItem);
     }
@@ -348,37 +556,76 @@ app.post('/api/upload-batch', upload.array('photos', 50), async (req, res) => {
 });
 
 /**
- * Get all photos list
+ * Get photos list with fast pagination & optional search
  */
 app.get('/api/photos', async (req, res) => {
   try {
     const baseUrl = getBaseUrl(req);
+    const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 100, 1000));
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const offsetParam = req.query.offset !== undefined ? parseInt(req.query.offset, 10) : NaN;
+    const offset = Number.isFinite(offsetParam) && offsetParam >= 0 ? offsetParam : (page - 1) * limit;
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
 
     if (isDbReady()) {
-      const photos = await Photo.find().sort({ uploadedAt: -1 }).lean();
-      // Ensure URL matches current host
+      const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const filter = search
+        ? {
+            $or: [
+              { originalName: { $regex: escaped, $options: 'i' } },
+              { fileName: { $regex: escaped, $options: 'i' } },
+            ],
+          }
+        : {};
+
+      const [totalAll, filteredCount, agg, photos] = await Promise.all([
+        Photo.countDocuments(),
+        search ? Photo.countDocuments(filter) : Promise.resolve(null),
+        Photo.aggregate([{ $group: { _id: null, totalBytes: { $sum: '$sizeBytes' } } }]),
+        Photo.find(filter).sort({ uploadedAt: -1 }).skip(offset).limit(limit).lean(),
+      ]);
+
+      const totalCount = filteredCount !== null ? filteredCount : totalAll;
+      const totalSizeBytes = (agg[0] && agg[0].totalBytes) || 0;
       const updatedPhotos = photos.map(p => ({
         ...p,
-        url: `${baseUrl}/uploads/${p.fileName}`
+        url: buildPhotoUrl(baseUrl, p.fileName),
       }));
-      return res.json({ success: true, count: updatedPhotos.length, photos: updatedPhotos });
+
+      return res.json({
+        success: true,
+        count: updatedPhotos.length,
+        total: totalCount,
+        totalAll,
+        totalSizeBytes,
+        page: Math.floor(offset / limit) + 1,
+        offset,
+        limit,
+        hasMore: offset + updatedPhotos.length < totalCount,
+        photos: updatedPhotos,
+      });
     }
 
-    // Disk fallback: also check uploads folder
-    const diskFiles = fs.readdirSync(uploadsDir).filter(f => !f.startsWith('.'));
-    const allPhotos = diskFiles.map(filename => {
-      const stat = fs.statSync(path.join(uploadsDir, filename));
-      return {
-        _id: filename,
-        fileName: filename,
-        originalName: filename,
-        sizeBytes: stat.size,
-        url: `${baseUrl}/uploads/${filename}`,
-        uploadedAt: stat.birthtime || stat.mtime,
-      };
-    }).sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
+    // Ultra-fast cached local disk mode
+    await refreshDiskCache(false);
+    const source = search
+      ? diskCatalog.filter(p => p.fileName.toLowerCase().includes(search) || p.originalName.toLowerCase().includes(search))
+      : diskCatalog;
+    const totalCount = source.length;
+    const slice = source.slice(offset, offset + limit).map(entry => formatDiskPhoto(entry, baseUrl));
 
-    res.json({ success: true, count: allPhotos.length, photos: allPhotos });
+    res.json({
+      success: true,
+      count: slice.length,
+      total: totalCount,
+      totalAll: diskCatalog.length,
+      totalSizeBytes: diskTotalBytes,
+      page: Math.floor(offset / limit) + 1,
+      offset,
+      limit,
+      hasMore: offset + slice.length < totalCount,
+      photos: slice,
+    });
   } catch (err) {
     console.error('Fetch photos error:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -393,18 +640,19 @@ app.delete('/api/photos/:id', async (req, res) => {
     const { id } = req.params;
     let photo = null;
 
-    if (isMongoConnected && mongoose.isValidObjectId(id)) {
+    if (isDbReady() && mongoose.isValidObjectId(id)) {
       photo = await Photo.findByIdAndDelete(id);
     }
 
-    const filename = photo ? photo.fileName : id;
+    const filename = path.basename(photo ? photo.fileName : id);
     const filePath = path.join(uploadsDir, filename);
 
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
 
-    fallbackPhotos = fallbackPhotos.filter(p => p._id !== id && p.fileName !== id);
+    removeDiskCacheEntry(filename);
+    fallbackPhotos = fallbackPhotos.filter(p => p._id !== id && p.fileName !== filename);
 
     res.json({ success: true, message: 'Photo deleted successfully' });
   } catch (err) {
@@ -418,7 +666,7 @@ app.delete('/api/photos/:id', async (req, res) => {
  */
 app.delete('/api/photos', async (req, res) => {
   try {
-    if (isMongoConnected) {
+    if (isDbReady()) {
       await Photo.deleteMany({});
     }
 
@@ -431,6 +679,7 @@ app.delete('/api/photos', async (req, res) => {
       }
     }
 
+    clearDiskCache();
     fallbackPhotos = [];
     res.json({ success: true, message: 'All photos deleted from server' });
   } catch (err) {
@@ -492,10 +741,10 @@ app.get('/api/photos/:id/download', async (req, res) => {
   try {
     const { id } = req.params;
     let photo = null;
-    if (isMongoConnected && mongoose.isValidObjectId(id)) {
+    if (isDbReady() && mongoose.isValidObjectId(id)) {
       photo = await Photo.findById(id);
     }
-    const filename = photo ? photo.fileName : id;
+    const filename = path.basename(photo ? photo.fileName : id);
     const downloadName = (photo && photo.originalName) ? photo.originalName : filename;
     const filePath = path.join(uploadsDir, filename);
 
@@ -510,8 +759,8 @@ app.get('/api/photos/:id/download', async (req, res) => {
   }
 });
 
-// Start Server
-app.listen(PORT, '0.0.0.0', () => {
+// Start HTTP Server
+httpServer.listen(PORT, '0.0.0.0', () => {
   const localIp = getLocalIpAddress();
   console.log('\n============================================================');
   console.log('🚀 GALLERY SERVER RUNNING (Node.js + Express + MongoDB)');
@@ -520,4 +769,12 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`📱 Wi-Fi (Android Phone):  http://${localIp}:${PORT}`);
   console.log(`🤖 Android Emulator:       http://10.0.2.2:${PORT}`);
   console.log('============================================================\n');
+
+  // Pre-warm disk catalog cache asynchronously so the first page load is instant
+  if (!USE_MONGODB) {
+    const t0 = Date.now();
+    refreshDiskCache(true).then((list) => {
+      console.log(`⚡ Disk cache ready: ${list.length} photos indexed in ${Date.now() - t0}ms`);
+    });
+  }
 });
