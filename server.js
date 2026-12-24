@@ -104,9 +104,12 @@ try {
 
 function scheduleDiskMetaSave() {
   if (diskMetaSaveTimer) return;
-  diskMetaSaveTimer = setTimeout(() => {
+  diskMetaSaveTimer = setTimeout(async () => {
     diskMetaSaveTimer = null;
-    fs.promises.writeFile(DISK_META_FILE, JSON.stringify(diskMetaMap)).catch(() => {});
+    try {
+      await fs.promises.mkdir(uploadsDir, { recursive: true });
+      await fs.promises.writeFile(DISK_META_FILE, JSON.stringify(diskMetaMap));
+    } catch {}
   }, 300);
 }
 
@@ -149,6 +152,7 @@ async function refreshDiskCache(force = false) {
 
   diskCacheScanPromise = (async () => {
     try {
+      await fs.promises.mkdir(uploadsDir, { recursive: true });
       const entries = await fs.promises.readdir(uploadsDir);
       const present = new Set();
       const missing = [];
@@ -362,6 +366,7 @@ if (USE_MONGODB) {
 // Configure Multer storage
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
+    fs.mkdirSync(uploadsDir, { recursive: true });
     cb(null, uploadsDir);
   },
   filename: function (req, file, cb) {
