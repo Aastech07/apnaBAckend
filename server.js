@@ -65,6 +65,15 @@ app.use('/uploads', express.static(uploadsDir, {
 }));
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Dedicated separate routes for User PhotoEdit Studio vs Admin Server Dashboard
+app.get(['/edit', '/studio'], (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+app.get('/admin', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'admin.html'));
+});
+
 const USE_MONGODB = process.env.USE_MONGODB === 'true'; // False by default for 100% instant, offline local disk storage
 
 // Fallback in-memory cache if MongoDB is offline
@@ -74,19 +83,41 @@ let isMongoConnecting = false;
 // High-speed incremental disk catalog cache (handles 10k-100k+ photos without blocking)
 const DISK_CACHE_TTL_MS = 30000;
 const STAT_BATCH_SIZE = 128;
+const DISK_META_FILE = path.join(uploadsDir, '.metadata.json');
 const diskCacheByName = new Map(); // fileName -> entry
+let diskMetaMap = Object.create(null); // fileName -> { originalName, uploadedAtMs }
+let diskMetaSaveTimer = null;
 let diskCatalog = [];              // sorted newest-first array of entries
 let diskTotalBytes = 0;
 let diskCacheLastScan = 0;
 let diskCacheReady = false;
 let diskCacheScanPromise = null;
 
+try {
+  if (fs.existsSync(DISK_META_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(DISK_META_FILE, 'utf8'));
+    if (parsed && typeof parsed === 'object') {
+      diskMetaMap = parsed;
+    }
+  }
+} catch {}
+
+function scheduleDiskMetaSave() {
+  if (diskMetaSaveTimer) return;
+  diskMetaSaveTimer = setTimeout(() => {
+    diskMetaSaveTimer = null;
+    fs.promises.writeFile(DISK_META_FILE, JSON.stringify(diskMetaMap)).catch(() => {});
+  }, 300);
+}
+
 function createDiskEntry(filename, stat) {
-  const uploadedAtMs = stat.birthtimeMs || stat.mtimeMs || Date.now();
+  const meta = diskMetaMap[filename];
+  const uploadedAtMs = (meta && meta.uploadedAtMs) || stat.birthtimeMs || stat.mtimeMs || Date.now();
+  const originalName = (meta && meta.originalName) || filename;
   return {
     _id: filename,
     fileName: filename,
-    originalName: filename,
+    originalName,
     sizeBytes: stat.size || 0,
     uploadedAtMs,
     uploadedAt: new Date(uploadedAtMs).toISOString(),
@@ -179,18 +210,21 @@ async function refreshDiskCache(force = false) {
   return diskCacheScanPromise;
 }
 
-function addDiskCacheEntry(file) {
+function addDiskCacheEntry(file, originalName) {
   if (!file || !file.filename) return;
   const uploadedAtMs = Date.now();
+  const resolvedName = originalName || file.originalname || file.filename;
   const existing = diskCacheByName.get(file.filename);
   const entry = {
     _id: file.filename,
     fileName: file.filename,
-    originalName: file.filename,
+    originalName: resolvedName,
     sizeBytes: file.size || 0,
     uploadedAtMs,
     uploadedAt: new Date(uploadedAtMs).toISOString(),
   };
+  diskMetaMap[file.filename] = { originalName: resolvedName, uploadedAtMs };
+  scheduleDiskMetaSave();
   diskCacheByName.set(file.filename, entry);
   if (existing) {
     diskTotalBytes -= existing.sizeBytes;
@@ -203,6 +237,10 @@ function addDiskCacheEntry(file) {
 }
 
 function removeDiskCacheEntry(filename) {
+  if (diskMetaMap[filename]) {
+    delete diskMetaMap[filename];
+    scheduleDiskMetaSave();
+  }
   const existing = diskCacheByName.get(filename);
   if (!existing) return;
   diskCacheByName.delete(filename);
@@ -212,6 +250,8 @@ function removeDiskCacheEntry(filename) {
 }
 
 function clearDiskCache() {
+  diskMetaMap = Object.create(null);
+  scheduleDiskMetaSave();
   diskCacheByName.clear();
   diskCatalog = [];
   diskTotalBytes = 0;
@@ -496,7 +536,7 @@ app.post('/api/upload', (req, res) => {
     }
 
     // Fallback mode
-    addDiskCacheEntry(file);
+    addDiskCacheEntry(file, originalName);
     const fallbackItem = { ...photoData, _id: file.filename };
     fallbackPhotos.unshift(fallbackItem);
 
@@ -543,7 +583,7 @@ app.post('/api/upload-batch', upload.array('photos', 50), async (req, res) => {
         }
       }
 
-      addDiskCacheEntry(file);
+      addDiskCacheEntry(file, file.originalname);
       const fallbackItem = { ...photoData, _id: file.filename };
       fallbackPhotos.unshift(fallbackItem);
       savedPhotos.push(fallbackItem);
@@ -750,7 +790,8 @@ app.get('/api/photos/:id/download', async (req, res) => {
       photo = await Photo.findById(id);
     }
     const filename = path.basename(photo ? photo.fileName : id);
-    const downloadName = (photo && photo.originalName) ? photo.originalName : filename;
+    const diskEntry = diskCacheByName.get(filename);
+    const downloadName = (photo && photo.originalName) || (diskEntry && diskEntry.originalName) || filename;
     const filePath = path.join(uploadsDir, filename);
 
     if (!fs.existsSync(filePath)) {
