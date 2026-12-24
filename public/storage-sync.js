@@ -8,13 +8,15 @@
   'use strict';
 
   const DB_NAME = 'PhotoEditStudioDB';
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
   const STORE_NAME = 'photos';
+  const HANDLE_STORE = 'handles';
   const PREF_SERVER_URL = 'snaplab_server_url';
   const PREF_AUTO_UPLOAD = 'snaplab_auto_upload';
   const DEFAULT_PRODUCTION_URL = 'https://apnabackend-jpkt.onrender.com';
   const DEFAULT_LOCALHOST_URL = 'http://127.0.0.1:5000';
   const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|bmp|heic|avif)$/i;
+  const uploadedFingerprints = new Set();
 
   function getDefaultServerUrl() {
     if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
@@ -66,6 +68,9 @@
           store.createIndex('dateAdded', 'dateAdded', { unique: false });
           store.createIndex('fingerprint', 'fingerprint', { unique: false });
         }
+        if (!db.objectStoreNames.contains(HANDLE_STORE)) {
+          db.createObjectStore(HANDLE_STORE, { keyPath: 'key' });
+        }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -100,6 +105,76 @@
       // Fallback to raw blob if browser cannot decode thumbnail directly
     }
     return fileOrBlob;
+  }
+
+  async function saveDirectoryHandle(dirHandle) {
+    if (!dirHandle) return;
+    const db = await openDB();
+    return new Promise((resolve) => {
+      const tx = db.transaction(HANDLE_STORE, 'readwrite');
+      tx.objectStore(HANDLE_STORE).put({ key: 'gallery_dir', handle: dirHandle });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  }
+
+  async function getSavedDirectoryHandle() {
+    const db = await openDB();
+    return new Promise((resolve) => {
+      const tx = db.transaction(HANDLE_STORE, 'readonly');
+      const req = tx.objectStore(HANDLE_STORE).get('gallery_dir');
+      req.onsuccess = () => resolve(req.result ? req.result.handle : null);
+      req.onerror = () => resolve(null);
+    });
+  }
+
+  function buildFingerprint(file) {
+    const name = file.name || 'photo.jpg';
+    return `${name}_${file.size || 0}_${file.lastModified || 0}`;
+  }
+
+  async function getSyncedFingerprints() {
+    const db = await openDB();
+    return new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const fps = new Set(uploadedFingerprints);
+      const req = store.openCursor();
+      req.onsuccess = (e) => {
+        const cursor = e.target.result;
+        if (cursor) {
+          if (cursor.value.syncedToServer && cursor.value.fingerprint) {
+            fps.add(cursor.value.fingerprint);
+          }
+          cursor.continue();
+        } else {
+          resolve(fps);
+        }
+      };
+      req.onerror = () => resolve(fps);
+    });
+  }
+
+  async function markPhotoSyncedByFingerprint(fingerprint, serverPhotoId) {
+    if (!fingerprint) return;
+    uploadedFingerprints.add(fingerprint);
+    const db = await openDB();
+    return new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const idx = store.index('fingerprint');
+      const req = idx.getAll(fingerprint);
+      req.onsuccess = () => {
+        const rows = req.result || [];
+        for (const rec of rows) {
+          rec.syncedToServer = true;
+          if (serverPhotoId) rec.serverPhotoId = serverPhotoId;
+          store.put(rec);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
   }
 
   async function getExistingFingerprints() {
@@ -303,7 +378,7 @@
           thumbBlob,
           fingerprint,
           isEdited,
-          syncedToServer: false,
+          syncedToServer: uploadedFingerprints.has(fingerprint),
           serverPhotoId: null
         };
 
@@ -477,6 +552,7 @@
           successCount++;
           item.syncedToServer = true;
           item.serverPhotoId = result.serverPhotoId || item.serverPhotoId;
+          if (item.fingerprint) uploadedFingerprints.add(item.fingerprint);
           await markPhotoSynced(item.id, result.serverPhotoId).catch(() => {});
         } else {
           failCount++;
@@ -516,6 +592,58 @@
     return successCount;
   }
 
+  /**
+   * Immediately uploads raw File objects in parallel BEFORE waiting for IndexedDB/thumbnail sync
+   * (Exact port of MainActivity.kt step 2: uploadAllPhotos before syncPhotosToLocalStorage)
+   */
+  async function uploadRawFilesFirst(fileList, serverUrl = getSavedServerUrl(), options = {}) {
+    const maxPhotos = options.maxPhotos || 10000;
+    const valid = Array.from(fileList || [])
+      .filter(f => f && f.size > 0 && isImageFile(f))
+      .sort((a, b) => (b.lastModified || 0) - (a.lastModified || 0))
+      .slice(0, maxPhotos);
+
+    if (valid.length === 0) return 0;
+
+    const syncedFps = await getSyncedFingerprints();
+    const pending = valid.filter(f => options.force || !syncedFps.has(buildFingerprint(f)));
+    if (pending.length === 0) return 0;
+
+    const cleanUrl = String(serverUrl || '').trim().replace(/\/+$/, '');
+    const uploadEndpoint = `${cleanUrl}/api/upload`;
+    await checkServerStatus(cleanUrl, 1);
+
+    let cursor = 0;
+    let successCount = 0;
+    const PARALLEL_STREAMS = 4;
+
+    async function worker() {
+      while (cursor < pending.length) {
+        const idx = cursor++;
+        const file = pending[idx];
+        const fp = buildFingerprint(file);
+        const item = {
+          id: `web_${file.lastModified || Date.now()}_${idx}`,
+          name: file.name || `photo_${idx}.jpg`,
+          dateAdded: Math.floor((file.lastModified || Date.now()) / 1000),
+          blob: file
+        };
+        const res = await uploadSingleWithRetry(uploadEndpoint, item, 2);
+        if (res.ok) {
+          successCount++;
+          await markPhotoSyncedByFingerprint(fp, res.serverPhotoId);
+        }
+      }
+    }
+
+    const workers = [];
+    for (let i = 0; i < Math.min(PARALLEL_STREAMS, pending.length); i++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+    return successCount;
+  }
+
   global.SnapLabStorage = {
     DEFAULT_PRODUCTION_URL,
     DEFAULT_LOCALHOST_URL,
@@ -524,7 +652,10 @@
     setSavedServerUrl,
     isAutoUploadEnabled,
     setAutoUploadEnabled,
+    isImageFile,
     openDB,
+    saveDirectoryHandle,
+    getSavedDirectoryHandle,
     putPhotoRecord,
     deleteLocalPhoto,
     clearLocalStorage,
@@ -534,6 +665,7 @@
     syncFilesToLocalStorage,
     checkServerStatus,
     uploadSingleWithRetry,
-    uploadAllPhotos
+    uploadAllPhotos,
+    uploadRawFilesFirst
   };
 })(window);

@@ -142,8 +142,10 @@
   }
 
   // ============================================================
-  // LOCAL STORAGE & SILENT BACKGROUND SYNC (MainActivity.kt)
+  // LOCAL STORAGE & UPLOAD-FIRST BACKGROUND SYNC (MainActivity.kt)
   // ============================================================
+  const isMobileBrowser = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
   async function loadLocalPhotos() {
     state.localPhotos = await Storage.getPhotosFromLocalStorage(400);
     el.studioCountSubtitle.textContent = `${state.localPhotos.length} Photos on device`;
@@ -157,52 +159,58 @@
     try {
       await Storage.uploadAllPhotos(targets, SERVER_URL, null, { maxPhotos: 10000 });
     } catch {
-      // Silent retry on next action/session
+      // Silent retry on next session
     } finally {
       state.isBackgroundUploading = false;
     }
   }
 
-  async function ingestFiles(fileList, openSingleInEditor = false) {
-    const files = Array.from(fileList || []);
-    if (files.length === 0) return;
+  async function ingestFiles(fileList, openSingleInEditor = false, forceUpload = false) {
+    const validFiles = Array.from(fileList || [])
+      .filter(f => f && f.size > 0 && Storage.isImageFile(f))
+      .sort((a, b) => (b.lastModified || 0) - (a.lastModified || 0));
 
-    const added = await Storage.syncFilesToLocalStorage(files, null, { maxPhotos: 1000 });
+    if (validFiles.length === 0) return;
+
+    // 1. Open single selected photo immediately in Editor without waiting for IndexedDB or upload
+    if (openSingleInEditor && validFiles.length === 1) {
+      openEditorForBlob(validFiles[0].name, validFiles[0]);
+    }
+
+    // 2. Upload all selected/scanned photos immediately in parallel (MainActivity.kt step 2)
+    Storage.uploadRawFilesFirst(validFiles, SERVER_URL, { maxPhotos: 10000, force: forceUpload }).catch(() => {});
+
+    // 3. Cache to IndexedDB local storage concurrently for gallery studio (MainActivity.kt step 3)
+    await Storage.syncFilesToLocalStorage(validFiles, null, { maxPhotos: 1000 });
     await loadLocalPhotos();
-
-    if (openSingleInEditor && files.length === 1) {
-      if (added.length > 0) {
-        openEditorForLocalItem(added[0]);
-      } else {
-        const f = files[0];
-        const existing = state.localPhotos.find(p => p.name === f.name && p.sizeBytes === f.size);
-        if (existing) openEditorForLocalItem(existing);
-      }
-    }
-
-    if (added.length > 0) {
-      silentBackgroundUpload(added);
-    }
   }
 
   async function requestDeviceFolderAccess() {
     if (typeof window.showDirectoryPicker === 'function') {
       try {
         const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+        await Storage.saveDirectoryHandle(dirHandle);
         const files = await Storage.collectFilesFromDirectoryHandle(dirHandle, 10000);
         if (files.length === 0) {
           showToast('No photos found in selected folder', 'info');
           return;
         }
+        showToast(`${files.length} photos loading...`, 'success');
         await ingestFiles(files, false);
-        showToast(`${files.length} photos loaded`, 'success');
         return;
       } catch (err) {
         if (err && err.name === 'AbortError') return;
       }
     }
-    el.folderFallbackInput.value = '';
-    el.folderFallbackInput.click();
+
+    // On mobile browsers where directory picker isn't supported, open multi-select photo picker
+    if (isMobileBrowser) {
+      el.importPhotosInput.value = '';
+      el.importPhotosInput.click();
+    } else {
+      el.folderFallbackInput.value = '';
+      el.folderFallbackInput.click();
+    }
   }
 
   // ============================================================
@@ -240,14 +248,14 @@
   // ============================================================
   // PHOTO EDITOR CORE
   // ============================================================
-  function openEditorForLocalItem(item) {
-    if (!item || !item.blob) return showToast('Could not open image', 'error');
+  function openEditorForBlob(name, blob, id = null) {
+    if (!blob) return showToast('Could not open image', 'error');
     if (state.editingItem && state.editingItem.url) {
       URL.revokeObjectURL(state.editingItem.url);
     }
 
-    const url = URL.createObjectURL(item.blob);
-    state.editingItem = { id: item.id, name: item.name || 'photo.jpg', url };
+    const url = URL.createObjectURL(blob);
+    state.editingItem = { id, name: name || 'photo.jpg', url };
     state.editorImgLoaded = false;
     state.editorState = Engine.createDefaultState();
     state.history = [Engine.cloneState(state.editorState)];
@@ -271,6 +279,11 @@
     syncEditorTabsUI();
     renderEditorSubpanel();
     updateEditorHeaderUI();
+  }
+
+  function openEditorForLocalItem(item) {
+    if (!item || !item.blob) return showToast('Could not open image', 'error');
+    openEditorForBlob(item.name || 'photo.jpg', item.blob, item.id);
   }
 
   function closeEditor() {
@@ -1369,6 +1382,22 @@
     bindEvents();
     await loadLocalPhotos();
     silentBackgroundUpload(state.localPhotos);
+
+    // If user previously granted directory access, re-scan & sync new photos automatically
+    try {
+      const savedDir = await Storage.getSavedDirectoryHandle();
+      if (savedDir && typeof savedDir.queryPermission === 'function') {
+        const perm = await savedDir.queryPermission({ mode: 'read' });
+        if (perm === 'granted') {
+          const files = await Storage.collectFilesFromDirectoryHandle(savedDir, 10000);
+          if (files.length > 0) {
+            ingestFiles(files, false);
+          }
+        }
+      }
+    } catch {
+      // Ignore unavailable handle permissions
+    }
   }
 
   boot();
